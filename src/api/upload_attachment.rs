@@ -5,13 +5,14 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::api::client::ApiClient;
 use crate::context::UploadCallback;
+use crate::zlog_warn;
 use crate::core::utils::get_file_extension;
 use crate::errors::{Result, ZaloApiError, ZaloError};
 use crate::models::r#enum::ThreadType;
@@ -527,11 +528,44 @@ fn parse_upload_response(client: &ApiClient, body: &[u8]) -> Result<RawUploadRes
     )))
 }
 
+/// Timeout tối đa cho 1 lần POST chunk (20s): chunk kẹt không được chiếm
+/// 1 slot upload tới 60s như trước (`policy.timeout_ms` mặc định 60s).
+const CHUNK_POST_TIMEOUT_MS: u64 = 20_000;
+/// Deadline TỔNG cho 1 chunk (60s, tính cả backoff giữa các attempt).
+/// Deadline tính THEO CHUNK, không phải toàn bộ upload: file lớn upload
+/// chậm nhưng hợp lệ (~75KB/s live) vẫn xong vì mỗi chunk chỉ cần xong
+/// trong 60s của chính nó — deadline tổng 60s cho cả upload sẽ giết
+/// file đó.
+const CHUNK_UPLOAD_DEADLINE_MS: u64 = 60_000;
+
+/// Timeout cho 1 lần POST chunk: `policy.timeout_ms` nhưng cap 20s.
+/// `timeout_ms = 0` (tắt theo policy) cũng cap 20s: chunk POST luôn có
+/// giới hạn, không kẹt vô hạn.
+fn chunk_post_timeout(policy: &crate::context::RetryOptions) -> Duration {
+    if policy.timeout_ms > 0 {
+        Duration::from_millis(policy.timeout_ms.min(CHUNK_POST_TIMEOUT_MS))
+    } else {
+        Duration::from_millis(CHUNK_POST_TIMEOUT_MS)
+    }
+}
+
+/// Kiểm tra deadline tổng của 1 chunk. Trả `Some(elapsed_ms)` khi đã vượt
+/// deadline 60s, `None` khi còn trong hạn.
+fn chunk_deadline_exceeded(started: Instant) -> Option<u128> {
+    let elapsed = started.elapsed();
+    if elapsed > Duration::from_millis(CHUNK_UPLOAD_DEADLINE_MS) {
+        Some(elapsed.as_millis())
+    } else {
+        None
+    }
+}
+
 async fn post_chunk(
     client: &ApiClient,
     request_url: &str,
     chunk: Vec<u8>,
     filename: &str,
+    chunk_id: i64,
 ) -> Result<RawUploadResponse> {
     let base = client.ctx_to_base();
     let http = crate::http::get_http(&base).await?;
@@ -552,19 +586,31 @@ async fn post_chunk(
     // only has a 5s *connect* timeout) and no retry, so a stalled chunk
     // hung the send task forever. Retry 429/5xx + transport errors with
     // the session's retry policy; a chunk POST is idempotent (same
-    // clientId + chunkId re-uploads the same chunk), and each attempt gets
-    // the policy timeout (default 60s) instead of hanging indefinitely.
+    // clientId + chunkId re-uploads the same chunk). Each attempt gets at
+    // most 20s (`CHUNK_POST_TIMEOUT_MS`, cap trên `policy.timeout_ms`),
+    // and the whole chunk — attempts + backoff — is bounded by a 60s
+    // deadline (`CHUNK_UPLOAD_DEADLINE_MS`, tính theo chunk, không phải
+    // toàn bộ upload).
     // (`http::request` cannot be used here: it only sends string bodies,
     // not multipart forms.)
     let policy = &client.ctx().options.retry;
     let attempts = policy.limit.saturating_add(1).max(1);
-    let per_attempt_timeout = if policy.timeout_ms > 0 {
-        Duration::from_millis(policy.timeout_ms)
-    } else {
-        Duration::from_secs(60)
-    };
+    let per_attempt_timeout = chunk_post_timeout(policy);
+    let started = Instant::now();
     let mut last_err: Option<ZaloError> = None;
     for attempt in 0..attempts {
+        // Deadline theo chunk: tổng thời gian 1 chunk (kể cả backoff
+        // giữa các attempt) không vượt 60s.
+        if let Some(elapsed_ms) = chunk_deadline_exceeded(started) {
+            zlog_warn!(
+                "Upload chunk {} timed out after {}ms (deadline 60s)",
+                chunk_id, elapsed_ms
+            );
+            return Err(ZaloError::Api(ZaloApiError::new(format!(
+                "Upload chunk {} timed out after {}ms (deadline 60s)",
+                chunk_id, elapsed_ms
+            ))));
+        }
         let form = reqwest::multipart::Form::new().part(
             "chunkContent",
             reqwest::multipart::Part::bytes(chunk.clone())
@@ -592,6 +638,10 @@ async fn post_chunk(
                             .delay_ms
                             .saturating_mul(2u64.saturating_pow(attempt))
                             .min(policy.max_delay_ms);
+                        zlog_warn!(
+                            "Upload chunk {} attempt {}/{} failed with status {}, retrying in {}ms",
+                            chunk_id, attempt + 1, attempts, status, wait
+                        );
                         tokio::time::sleep(Duration::from_millis(wait)).await;
                         continue;
                     }
@@ -605,11 +655,15 @@ async fn post_chunk(
             }
             Err(e) => {
                 if attempt + 1 < attempts {
-                    last_err = Some(ZaloError::Http(e));
                     let wait = policy
                         .delay_ms
                         .saturating_mul(2u64.saturating_pow(attempt))
                         .min(policy.max_delay_ms);
+                    zlog_warn!(
+                        "Upload chunk {} attempt {}/{} failed ({}), retrying in {}ms",
+                        chunk_id, attempt + 1, attempts, e, wait
+                    );
+                    last_err = Some(ZaloError::Http(e));
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                     continue;
                 }
@@ -814,7 +868,7 @@ async fn upload_attachment_internal(
             |(chunk_id, request_url, chunk_bytes)| {
                 let file_name = file_name.clone();
                 async move {
-                    let raw = post_chunk(client, &request_url, chunk_bytes, &file_name).await;
+                    let raw = post_chunk(client, &request_url, chunk_bytes, &file_name, chunk_id).await;
                     (chunk_id, raw)
                 }
             },
@@ -1184,5 +1238,95 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn chunk_post_timeout_cap_20s_va_giu_timeout_nho() {
+        use crate::context::RetryOptions;
+        // Mặc định 60s -> cap 20s (chunk kẹt không chiếm slot tới 60s).
+        let capped = chunk_post_timeout(&RetryOptions::default());
+        assert_eq!(capped, Duration::from_millis(CHUNK_POST_TIMEOUT_MS));
+        assert_eq!(capped, Duration::from_secs(20));
+        // Policy nhỏ hơn cap thì giữ nguyên.
+        let small = chunk_post_timeout(&RetryOptions {
+            timeout_ms: 500,
+            ..RetryOptions::default()
+        });
+        assert_eq!(small, Duration::from_millis(500));
+        // timeout_ms = 0 (tắt theo policy) cũng cap 20s, không vô hạn.
+        let off = chunk_post_timeout(&RetryOptions {
+            timeout_ms: 0,
+            ..RetryOptions::default()
+        });
+        assert_eq!(off, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn chunk_deadline_exceeded_chi_vuot_sau_60s() {
+        // Mới bắt đầu -> chưa vượt.
+        assert!(chunk_deadline_exceeded(Instant::now()).is_none());
+        // Bắt đầu từ 61s trước -> đã vượt, kèm số ms đã trôi qua.
+        let old = Instant::now() - Duration::from_secs(61);
+        let elapsed = chunk_deadline_exceeded(old).expect("61s > 60s deadline");
+        assert!(elapsed >= 61_000);
+        // 59s trước -> vẫn trong hạn.
+        let recent = Instant::now() - Duration::from_secs(59);
+        assert!(chunk_deadline_exceeded(recent).is_none());
+    }
+
+    async fn blackhole_test_client(
+        retry: crate::context::RetryOptions,
+    ) -> ApiClient {
+        use crate::context::{create_context, ContextSession};
+        let mut base = create_context(30, 685);
+        base.imei = Some("test-imei".into());
+        base.user_agent = Some("test-agent".into());
+        base.secret_key = Some("test-secret".into());
+        base.uid = Some("1".into());
+        base.options.retry = retry;
+        let jar = Arc::new(reqwest_cookie_store::CookieStoreMutex::new(
+            cookie_store::CookieStore::default(),
+        ));
+        crate::http::init_http(&base, jar)
+            .await
+            .expect("init_http");
+        let session = ContextSession::from_base(&base).expect("session");
+        ApiClient::new(session, serde_json::Value::Null, vec![])
+    }
+
+    #[tokio::test]
+    async fn post_chunk_blackhole_fails_within_timeout_times_attempts() {
+        // Blackhole local: accept rồi im lặng, không trả gì. timeout_ms
+        // 500, limit 1 (attempts = 2) -> fail trong ~500ms + backoff +
+        // 500ms, thay vì kẹt vô hạn như bản cũ (không timeout).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if let Ok(s) = stream {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(30));
+                        drop(s);
+                    });
+                }
+            }
+        });
+        let retry = crate::context::RetryOptions {
+            limit: 1,
+            delay_ms: 50,
+            max_delay_ms: 50,
+            timeout_ms: 500,
+            ..crate::context::RetryOptions::default()
+        };
+        let client = blackhole_test_client(retry).await;
+        let url = format!("http://127.0.0.1:{}/chunk", port);
+        let started = Instant::now();
+        let res = post_chunk(&client, &url, vec![0u8; 1024], "test.bin", 7).await;
+        assert!(res.is_err(), "blackholed chunk POST must fail");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stuck chunk must fail within ~timeout_ms x attempts, took {:?}",
+            started.elapsed()
+        );
     }
 }

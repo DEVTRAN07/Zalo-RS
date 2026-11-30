@@ -21,6 +21,12 @@ pub struct RetryOptions {
     pub methods: Vec<String>,
     /// Overall request timeout (ms). Default `60000`. Use `0` to disable.
     pub timeout_ms: u64,
+    /// Total deadline (ms) across ALL attempts of one request, including
+    /// backoff sleeps. Default `0` = disabled (no total deadline).
+    /// When set, `http::request` fails before starting an attempt whose
+    /// elapsed time already exceeds the deadline, so a request with many
+    /// retries can never run far past this budget.
+    pub total_deadline_ms: u64,
 }
 
 impl Default for RetryOptions {
@@ -31,6 +37,7 @@ impl Default for RetryOptions {
             max_delay_ms: 5000,
             methods: vec!["GET".into(), "HEAD".into()],
             timeout_ms: 60_000,
+            total_deadline_ms: 0,
         }
     }
 }
@@ -353,6 +360,19 @@ pub fn create_context(api_type: u32, api_version: u32) -> ContextBase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_options_default_total_deadline_is_disabled() {
+        // total_deadline_ms = 0 (tắt): hành vi cũ giữ nguyên trừ khi caller
+        // bật deadline tường minh; connect fail-fast (item 3) không phụ
+        // thuộc deadline này.
+        let opts = RetryOptions::default();
+        assert_eq!(opts.limit, 3);
+        assert_eq!(opts.delay_ms, 250);
+        assert_eq!(opts.max_delay_ms, 5000);
+        assert_eq!(opts.timeout_ms, 60_000);
+        assert_eq!(opts.total_deadline_ms, 0);
+    }
 
     #[test]
     fn file_done_stash_store_take_once() {
