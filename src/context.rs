@@ -203,34 +203,64 @@ impl FileDoneStash {
     /// Store `data` for `file_id`, evicting expired entries and, if the
     /// stash is full, the oldest entry.
     pub fn store(&self, file_id: String, data: Value) {
-        let now = std::time::Instant::now();
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, (_, at)| now.duration_since(*at) < FILE_DONE_STASH_TTL);
-            if map.len() >= FILE_DONE_STASH_CAP && !map.contains_key(&file_id) {
-                if let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, (_, at))| *at)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest);
-                }
-            }
-            map.insert(file_id, (data, now));
+            Self::insert_locked(&mut map, file_id, data);
         }
     }
 
     /// Take the stashed event for `file_id`, if any and not expired.
     pub fn take(&self, file_id: &str) -> Option<Value> {
-        let now = std::time::Instant::now();
         if let Ok(mut map) = self.inner.lock() {
-            match map.remove(file_id) {
-                Some((data, at)) if now.duration_since(at) < FILE_DONE_STASH_TTL => {
-                    Some(data)
-                }
-                _ => None,
-            }
+            Self::take_locked(&mut map, file_id)
         } else {
             None
+        }
+    }
+
+    /// Lock the stash map directly so a caller can hold it across a
+    /// paired callbacks+stash operation. Lock order everywhere is
+    /// callbacks → stash (see `register_upload_callback` and the
+    /// `file_done` dispatcher in `ws/mod.rs`): holding both locks
+    /// across remove+store / insert+take closes the interleave where
+    /// an event gets stashed while its callback already exists and the
+    /// waiter then stalls for the full 120s.
+    pub fn lock_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Value, std::time::Instant)>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Insert into an already-locked stash map (TTL eviction + cap).
+    /// Same logic as [`FileDoneStash::store`], split out so callers
+    /// holding the lock (see [`FileDoneStash::lock_map`]) reuse it.
+    pub fn insert_locked(
+        map: &mut HashMap<String, (Value, std::time::Instant)>,
+        file_id: String,
+        data: Value,
+    ) {
+        let now = std::time::Instant::now();
+        map.retain(|_, (_, at)| now.duration_since(*at) < FILE_DONE_STASH_TTL);
+        if map.len() >= FILE_DONE_STASH_CAP && !map.contains_key(&file_id) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(file_id, (data, now));
+    }
+
+    /// Take from an already-locked stash map, honouring TTL.
+    /// Same logic as [`FileDoneStash::take`], split out so callers
+    /// holding the lock (see [`FileDoneStash::lock_map`]) reuse it.
+    pub fn take_locked(
+        map: &mut HashMap<String, (Value, std::time::Instant)>,
+        file_id: &str,
+    ) -> Option<Value> {
+        let now = std::time::Instant::now();
+        match map.remove(file_id) {
+            Some((data, at)) if now.duration_since(at) < FILE_DONE_STASH_TTL => Some(data),
+            _ => None,
         }
     }
 

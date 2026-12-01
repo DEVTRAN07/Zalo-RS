@@ -821,11 +821,28 @@ async fn dispatch_file_done_callback(ctx: &ContextSession, event_data: &Value) {
             "fileUrl": file_url,
             "fileId": file_id.clone(),
         });
-        let callback = ctx
-            .upload_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&file_id);
+        // Giữ lock `upload_callbacks` xuyên suốt cặp remove+store (cùng
+        // thứ tự lock callbacks → stash với phía `register_upload_callback`
+        // trong `api::upload_attachment`): nếu register chen vào giữa
+        // remove và store, event sẽ kẹt trong stash trong khi callback đã
+        // tồn tại → waiter chờ đủ 120s. Callback được gọi SAU khi đã thả
+        // lock (await trong lock std sẽ kẹt dispatcher).
+        let callback = {
+            let mut callbacks = ctx
+                .upload_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cb = callbacks.remove(&file_id);
+            if cb.is_none() {
+                let mut stash = ctx.file_done_stash.lock_map();
+                crate::context::FileDoneStash::insert_locked(
+                    &mut stash,
+                    file_id.clone(),
+                    data.clone(),
+                );
+            }
+            cb
+        };
         if let Some(cb) = callback {
             // Log warn (chỉ fileId, KHÔNG log giá trị URL) để log live
             // chứng minh được event đã về và giao cho waiter.
@@ -845,7 +862,6 @@ async fn dispatch_file_done_callback(ctx: &ContextSession, event_data: &Value) {
                 "file_done for {} arrived before its callback was registered; stashing",
                 file_id
             );
-            ctx.file_done_stash.store(file_id, data);
         }
     }
 }

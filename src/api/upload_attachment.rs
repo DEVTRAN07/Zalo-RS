@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::api::client::ApiClient;
-use crate::context::UploadCallback;
+use crate::context::{FileDoneStash, UploadCallback};
 use crate::zlog_warn;
 use crate::core::utils::get_file_extension;
 use crate::errors::{Result, ZaloApiError, ZaloError};
@@ -141,6 +141,37 @@ struct RawUploadResponse {
     /// key, không giá trị) — phục vụ log chẩn đoán vụ ảnh ra HD thay vì
     /// ORIGINAL: xem server có trả `oriUrl` không.
     data_keys: Vec<String>,
+    /// Chunk này server đã nhận từ lần POST trước (retry gửi lại):
+    /// response tổng hợp, không mang `file_id`/`photo_id`/`file_url`
+    /// thật. `pick_final_raw` phải ưu tiên raw thật của các chunk
+    /// khác, chỉ dùng raw này khi không còn raw nào khác.
+    duplicated: bool,
+}
+
+impl RawUploadResponse {
+    /// Response tổng hợp cho một chunk server đã nhận rồi: lần POST
+    /// đầu đã tới server (và có thể đã hoàn tất file, phát `file_done`),
+    /// chỉ response lần đầu bị mất nên client retry. Server trả lại
+    /// `error_code=1 "Duplicated"` hoặc `fileId`/`photoId` `"-1"` thay
+    /// cho id thật — coi như "chunk đã có", không phải lỗi, và để
+    /// `file_id`/`file_url` thật nằm ở response các chunk trước /
+    /// event `file_done` quyết định.
+    fn duplicated(chunk_id: i64) -> Self {
+        Self {
+            finished: Value::Null,
+            client_file_id: 0,
+            chunk_id,
+            file_id: None,
+            photo_id: None,
+            normal_url: None,
+            hd_url: None,
+            thumb_url: None,
+            ori_url: None,
+            file_url: None,
+            data_keys: Vec::new(),
+            duplicated: true,
+        }
+    }
 }
 
 impl RawUploadResponse {
@@ -197,6 +228,7 @@ impl RawUploadResponse {
                 .as_object()
                 .map(|o| o.keys().cloned().collect())
                 .unwrap_or_default(),
+            duplicated: false,
         }
     }
 }
@@ -412,14 +444,22 @@ fn register_upload_callback(client: &ApiClient, file_id: &str) -> oneshot::Recei
             }
         }) as Pin<Box<dyn Future<Output = ()> + Send>>
     });
-    if let Ok(mut map) = client.ctx().upload_callbacks.lock() {
-        map.insert(file_id.to_string(), callback.clone());
-    }
+    // Giữ lock `upload_callbacks` xuyên suốt cặp insert+take (cùng thứ
+    // tự lock callbacks → stash với phía dispatcher trong `ws/mod.rs`):
+    // nếu dispatcher chen vào giữa insert và take, event sẽ kẹt trong
+    // stash trong khi callback đã tồn tại → waiter chờ đủ 120s.
+    let stashed = if let Ok(mut callbacks) = client.ctx().upload_callbacks.lock() {
+        callbacks.insert(file_id.to_string(), callback.clone());
+        let mut stash = client.ctx().file_done_stash.lock_map();
+        FileDoneStash::take_locked(&mut stash, file_id)
+    } else {
+        None
+    };
     // The server may already have emitted `file_done` before this
     // callback existed (single-chunk upload); if the dispatcher stashed
     // that event, deliver it to the callback right away instead of
     // waiting out the 120s timeout.
-    if let Some(data) = client.ctx().file_done_stash.take(file_id) {
+    if let Some(data) = stashed {
         let cb = callback;
         tokio::spawn(async move {
             cb(data).await;
@@ -585,8 +625,12 @@ async fn post_chunk(
     // The old code sent the chunk with no per-request timeout (the client
     // only has a 5s *connect* timeout) and no retry, so a stalled chunk
     // hung the send task forever. Retry 429/5xx + transport errors with
-    // the session's retry policy; a chunk POST is idempotent (same
-    // clientId + chunkId re-uploads the same chunk). Each attempt gets at
+    // the session's retry policy. NOTE: a chunk POST is NOT idempotent
+    // (giả định cũ sai): server từ chối chunk gửi lại bằng
+    // `error_code=1 "Duplicated"` hoặc trả `fileId`/`photoId` `"-1"`,
+    // nên retry (attempt > 0) gặp 2 dấu hiệu đó thì coi là "chunk đã
+    // có trên server" thay vì lỗi (xem `RawUploadResponse::duplicated`).
+    // Each attempt gets at
     // most 20s (`CHUNK_POST_TIMEOUT_MS`, cap trên `policy.timeout_ms`),
     // and the whole chunk — attempts + backoff — is bounded by a 60s
     // deadline (`CHUNK_UPLOAD_DEADLINE_MS`, tính theo chunk, không phải
@@ -651,7 +695,49 @@ async fn post_chunk(
                     ))));
                 }
                 let body = resp.bytes().await.map_err(ZaloError::Http)?;
-                return parse_upload_response(client, &body);
+                match parse_upload_response(client, &body) {
+                    Ok(raw) => {
+                        // Retry của chunk server đã nhận: lần POST đầu đã
+                        // tới server nhưng response bị mất, nên lần gửi
+                        // lại trả `fileId`/`photoId` "-1" thay cho id
+                        // thật. Coi là "chunk đã có", không phải lỗi —
+                        // id thật nằm ở response các chunk trước /
+                        // event `file_done`.
+                        if attempt > 0
+                            && (raw.file_id.as_deref() == Some("-1")
+                                || raw.photo_id.as_deref() == Some("-1"))
+                        {
+                            zlog_warn!(
+                                "Upload chunk {} attempt {}/{}: server tra id -1 (chunk da nhan), coi nhu duplicated",
+                                chunk_id,
+                                attempt + 1,
+                                attempts
+                            );
+                            return Ok(RawUploadResponse::duplicated(chunk_id));
+                        }
+                        return Ok(raw);
+                    }
+                    Err(ZaloError::Api(e))
+                        if attempt > 0
+                            && e.code == Some(1)
+                            && e.message.contains("Duplicated") =>
+                    {
+                        // Retry của chunk server đã nhận: lần POST đầu đã
+                        // tới server nhưng lỗi mạng/response mất, nên lần
+                        // gửi lại bị từ chối bằng `error_code=1
+                        // "Duplicated"`. Coi là "chunk đã có", không
+                        // phải lỗi — id thật nằm ở response các chunk
+                        // trước / event `file_done`.
+                        zlog_warn!(
+                            "Upload chunk {} attempt {}/{}: server tra Duplicated (chunk da nhan), coi nhu duplicated",
+                            chunk_id,
+                            attempt + 1,
+                            attempts
+                        );
+                        return Ok(RawUploadResponse::duplicated(chunk_id));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Err(e) => {
                 if attempt + 1 < attempts {
@@ -687,18 +773,30 @@ const MAX_CHUNKS_IN_FLIGHT: usize = 4;
 /// (chunkId == total_chunk) mới mang URL đầy đủ (finished=true); các chunk
 /// giữa chỉ mang fileId/photoId. Thiếu chunk cuối (không nên xảy ra) thì
 /// fallback response về sau cùng.
+///
+/// Raw `duplicated` (chunk gửi lại, server đã nhận từ lần POST trước)
+/// không mang id/URL thật nên không được đầu độc lựa chọn: ưu tiên raw
+/// thật có chunkId == total_chunk, rồi raw thật về sau cùng; chỉ dùng
+/// raw duplicated khi không còn raw nào khác (upload 1 chunk duy nhất
+/// bị trùng — caller sẽ rơi về lỗi "without a fileUrl" vì không còn
+/// nguồn nào cho file_id/file_url thật).
 fn pick_final_raw(
     collected: Vec<(i64, RawUploadResponse)>,
     total_chunk: usize,
 ) -> Option<RawUploadResponse> {
     let mut fallback: Option<RawUploadResponse> = None;
+    let mut dup_fallback: Option<RawUploadResponse> = None;
     for (chunk_id, raw) in collected {
+        if raw.duplicated {
+            dup_fallback = Some(raw);
+            continue;
+        }
         if chunk_id as usize == total_chunk {
             return Some(raw);
         }
         fallback = Some(raw);
     }
-    fallback
+    fallback.or(dup_fallback)
 }
 
 pub async fn upload_attachment(
@@ -1157,6 +1255,45 @@ mod tests {
     }
 
     #[test]
+    fn pick_final_raw_bo_qua_raw_duplicated() {
+        // Chunk cuối bị Duplicated (synthetic, không id/URL thật) nhưng
+        // chunk 1, 2 mang fileId thật -> chọn chunk 2 (raw thật về sau
+        // cùng), không chọn synthetic chunk cuối.
+        let mk_dup = |chunk_id: i64, file_id: &str| {
+            let mut raw = RawUploadResponse::from_value(serde_json::json!({
+                "chunkId": chunk_id,
+                "fileId": file_id,
+            }));
+            raw.duplicated = true;
+            (chunk_id, raw)
+        };
+        let mk = |chunk_id: i64| {
+            (
+                chunk_id,
+                RawUploadResponse::from_value(serde_json::json!({
+                    "chunkId": chunk_id,
+                    "fileId": "f1",
+                })),
+            )
+        };
+        let got = pick_final_raw(vec![mk_dup(3, "-1"), mk(1), mk(2)], 3).unwrap();
+        assert_eq!(got.chunk_id, 2);
+        assert!(!got.duplicated);
+        assert_eq!(got.file_id.as_deref(), Some("f1"));
+        // Chunk cuối thật vẫn thắng synthetic chunk giữa.
+        let got2 = pick_final_raw(vec![mk_dup(2, "-1"), mk(3)], 3).unwrap();
+        assert_eq!(got2.chunk_id, 3);
+        assert!(!got2.duplicated);
+        // Toàn bộ đều duplicated (upload 1 chunk duy nhất bị trùng) ->
+        // synthetic là lựa chọn duy nhất; caller sẽ rơi về lỗi fileUrl
+        // vì không còn nguồn nào cho file_id/file_url thật.
+        let got3 = pick_final_raw(vec![(1, RawUploadResponse::duplicated(1))], 1).unwrap();
+        assert!(got3.duplicated);
+        assert!(got3.file_id.is_none());
+        assert!(got3.file_url.is_none());
+    }
+
+    #[test]
     fn classify_gif_is_image_and_mov_webm_are_video() {
         assert!(matches!(classify_extension("gif"), FileKind::Image));
         assert!(matches!(classify_extension("GIF"), FileKind::Image));
@@ -1211,6 +1348,26 @@ mod tests {
             "data": {"error_code": 9, "error_message": "bad"}
         }))
         .is_err());
+    }
+
+    #[test]
+    fn raw_from_envelope_duplicated_error_code_1() {
+        // Envelope layer vẫn trả Err cho Duplicated (code 1) — chính
+        // `post_chunk` mới đổi nó thành synthetic "chunk đã có" khi
+        // retry (attempt > 0); test này pin mặt error để post_chunk
+        // bắt đúng code + message.
+        let err = raw_from_envelope(serde_json::json!({
+            "error_code": 1,
+            "error_message": "Duplicated"
+        }))
+        .unwrap_err();
+        match err {
+            ZaloError::Api(e) => {
+                assert_eq!(e.code, Some(1));
+                assert!(e.message.contains("Duplicated"));
+            }
+            other => panic!("expected Api error, got {:?}", other),
+        }
     }
 
     #[test]
@@ -1328,5 +1485,149 @@ mod tests {
             "stuck chunk must fail within ~timeout_ms x attempts, took {:?}",
             started.elapsed()
         );
+    }
+
+    /// Local server cho test retry chunk trùng: đọc hết request rồi
+    /// theo `first` — `None` thì đóng không trả gì (giả lập lỗi mạng ở
+    /// attempt 1, client retry), `Some(body)` thì trả HTTP 200 với
+    /// body đó ngay attempt 1. Connection thứ 2 luôn trả HTTP 200 với
+    /// `second`.
+    fn flaky_chunk_server(first: Option<&'static str>, second: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let respond = |s: &mut std::net::TcpStream, body: &str| {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            };
+            let read_request = |s: &mut std::net::TcpStream| {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf);
+                let content_len = text
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let header_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .unwrap_or(buf.len());
+                let mut have = buf.len().saturating_sub(header_end);
+                while have < content_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => have += n,
+                        Err(_) => break,
+                    }
+                }
+            };
+            for (i, stream) in listener.incoming().take(2).enumerate() {
+                let Ok(mut s) = stream else { continue };
+                read_request(&mut s);
+                if i == 0 {
+                    match first {
+                        Some(body) => respond(&mut s, body),
+                        // Attempt 1: lỗi mạng — đóng không trả gì.
+                        None => drop(s),
+                    }
+                } else {
+                    respond(&mut s, second);
+                }
+            }
+        });
+        port
+    }
+
+    fn duplicated_retry_options() -> crate::context::RetryOptions {
+        crate::context::RetryOptions {
+            limit: 1,
+            delay_ms: 50,
+            max_delay_ms: 50,
+            timeout_ms: 500,
+            ..crate::context::RetryOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn post_chunk_retry_duplicated_treated_as_success() {
+        // Chunk 2 attempt 1 lỗi mạng -> retry attempt 2 -> server trả
+        // HTTP 200, envelope error_code=1 "Duplicated": chunk đã có
+        // trên server, post_chunk phải trả synthetic thay vì Err để
+        // upload không abort.
+        let port = flaky_chunk_server(
+            None,
+            r#"{"error_code":1,"error_message":"Duplicated"}"#,
+        );
+        let client = blackhole_test_client(duplicated_retry_options()).await;
+        let url = format!("http://127.0.0.1:{}/chunk", port);
+        let raw = post_chunk(&client, &url, vec![0u8; 1024], "test.bin", 2)
+            .await
+            .expect("retry gap Duplicated phai tra synthetic thay vi Err");
+        assert!(raw.duplicated);
+        assert_eq!(raw.chunk_id, 2);
+        assert!(raw.file_id.is_none());
+        assert!(raw.photo_id.is_none());
+        assert!(raw.file_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_chunk_retry_minus_one_id_treated_as_duplicated() {
+        // Chunk cuối gửi lại: lần đầu đã tới server và hoàn tất file,
+        // response lần đầu mất -> retry trả lại response với fileId "-1":
+        // coi là chunk đã có, không phải lỗi "Upload rejected by server".
+        let port = flaky_chunk_server(
+            None,
+            r#"{"error_code":0,"data":{"chunkId":3,"fileId":"-1","photoId":"-1","clientFileId":9}}"#,
+        );
+        let client = blackhole_test_client(duplicated_retry_options()).await;
+        let url = format!("http://127.0.0.1:{}/chunk", port);
+        let raw = post_chunk(&client, &url, vec![0u8; 1024], "test.bin", 3)
+            .await
+            .expect("retry gap fileId -1 phai tra synthetic thay vi Err");
+        assert!(raw.duplicated);
+        assert_eq!(raw.chunk_id, 3);
+        assert!(raw.file_id.is_none());
+        assert!(raw.photo_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_chunk_first_attempt_duplicated_still_errors() {
+        // Ranh giới spec: chỉ retry (attempt > 0) mới đổi Duplicated
+        // thành synthetic. Attempt đầu đã bị Duplicated thì vẫn Err
+        // (chunk có thể đã được upload bởi một lần chạy khác).
+        let port = flaky_chunk_server(
+            Some(r#"{"error_code":1,"error_message":"Duplicated"}"#),
+            r#"{"error_code":1,"error_message":"Duplicated"}"#,
+        );
+        let client = blackhole_test_client(duplicated_retry_options()).await;
+        let url = format!("http://127.0.0.1:{}/chunk", port);
+        let res = post_chunk(&client, &url, vec![0u8; 1024], "test.bin", 2).await;
+        assert!(res.is_err(), "first-attempt Duplicated must still fail");
     }
 }
