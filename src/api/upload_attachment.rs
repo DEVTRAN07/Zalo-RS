@@ -475,6 +475,46 @@ fn unregister_upload_callback(client: &ApiClient, file_id: &str) {
     client.ctx().file_done_stash.remove(file_id);
 }
 
+/// `file_id` nào trong response chunk thì đăng ký được waiter `file_done`:
+/// phải có thật và không phải `"-1"` (chunk server đã nhận rồi — xem
+/// `post_chunk`: retry gặp `-1` thì coi là `duplicated`, không có id
+/// thật; event `file_done` không bao giờ mang id `"-1"` nên đăng ký
+/// dưới id này là chờ một event không bao giờ tới).
+fn registerable_file_id(raw: &RawUploadResponse) -> Option<String> {
+    raw.file_id.clone().filter(|s| !s.is_empty() && s != "-1")
+}
+
+/// Đổi waiter `file_done` sang `file_id` CUỐI của file (id ở response
+/// chunk cuối — `pick_final_raw`).
+///
+/// Vòng chunk đăng ký waiter ngay khi response chunk ĐẦU TIÊN có id, nên
+/// waiter có thể mang id SỚM khác id cuối: server trả `"-1"` cho chunk
+/// đã nhận rồi, hoặc id tạm của chunk đầu khác id cuối của file đã
+/// hoàn tất. Event `file_done` mang id CUỐI — dispatcher không tìm thấy
+/// callback cho id đó thì stash event lại, còn waiter (đang chờ id sớm)
+/// không bao giờ được gọi → kẹt đủ 120s rồi lỗi "file_done event never
+/// arrived" dù event đã về và đã stash (live 2026-12-03: pick /scl #2,
+/// event `file_done for 454593359458` bị stash, final raw có fileId,
+/// waiter chờ ~2 phút rồi lỗi).
+///
+/// Trả receiver MỚI khi id cuối khác id đã đăng ký (hủy đăng ký cũ rồi
+/// đăng ký lại dưới id cuối — `register_upload_callback` lấy ngay event
+/// đã stash cho id đó nên waiter mới xong ngay, không chờ lại); trả
+/// `None` khi id không đổi hoặc id cuối rỗng (giữ nguyên waiter cũ).
+fn reregister_upload_callback_for_final_id(
+    client: &ApiClient,
+    registered_id: Option<&str>,
+    final_id: &str,
+) -> Option<oneshot::Receiver<Value>> {
+    if final_id.is_empty() || registered_id == Some(final_id) {
+        return None;
+    }
+    if let Some(old) = registered_id {
+        unregister_upload_callback(client, old);
+    }
+    Some(register_upload_callback(client, final_id))
+}
+
 /// Pick the URL to send the message with. `file_done` data wins; the chunk
 /// response's own `fileUrl` is the fallback. Never returns an empty URL:
 /// a caller that sent an empty `fileUrl` would fail downstream anyway, so
@@ -987,7 +1027,7 @@ async fn upload_attachment_internal(
                 }
             };
             if needs_file_done && upload_rx.is_none() {
-                if let Some(fid) = raw.file_id.clone().filter(|s| !s.is_empty()) {
+                if let Some(fid) = registerable_file_id(&raw) {
                     upload_rx = Some(register_upload_callback(client, &fid));
                     upload_file_id = Some(fid);
                 }
@@ -1069,9 +1109,17 @@ async fn upload_attachment_internal(
                 // If the file id only appeared in the last chunk response
                 // (e.g. a single-chunk upload), register now, immediately
                 // after the upload — the early-registration path above
-                // already handled the multi-chunk case.
-                if upload_rx.is_none() && !file_id.is_empty() {
-                    upload_rx = Some(register_upload_callback(client, &file_id));
+                // already handled the multi-chunk case. Và nếu id cuối
+                // khác id đã đăng ký sớm (id sớm là "-1"/id tạm), đổi
+                // waiter sang đúng id cuối — nếu không event `file_done`
+                // cho id cuối sẽ kẹt trong stash còn waiter chờ id sớm
+                // đủ 120s (xem `reregister_upload_callback_for_final_id`).
+                if let Some(rx) = reregister_upload_callback_for_final_id(
+                    client,
+                    upload_file_id.as_deref(),
+                    &file_id,
+                ) {
+                    upload_rx = Some(rx);
                     upload_file_id = Some(file_id.clone());
                 }
 
@@ -1291,6 +1339,75 @@ mod tests {
         assert!(got3.duplicated);
         assert!(got3.file_id.is_none());
         assert!(got3.file_url.is_none());
+    }
+
+    #[test]
+    fn registerable_file_id_bo_qua_rong_va_id_am_1() {
+        // "-1" là chunk server đã nhận rồi (không có id thật) — đăng ký
+        // waiter dưới "-1" là chờ event không bao giờ tới (xem
+        // `registerable_file_id`).
+        let mk = |file_id: Option<&str>| {
+            let mut v = serde_json::json!({"chunkId": 1});
+            if let Some(id) = file_id {
+                v["fileId"] = serde_json::Value::String(id.to_string());
+            }
+            RawUploadResponse::from_value(v)
+        };
+        assert_eq!(
+            registerable_file_id(&mk(Some("454593359458"))).as_deref(),
+            Some("454593359458")
+        );
+        assert_eq!(registerable_file_id(&mk(Some("-1"))), None);
+        assert_eq!(registerable_file_id(&mk(Some(""))), None);
+        assert_eq!(registerable_file_id(&mk(None)), None);
+    }
+
+    #[tokio::test]
+    async fn reregister_file_done_id_cuoi_lay_event_da_stash() {
+        // Hồi quy live 2026-12-03 pick /scl #2: chunk đầu đăng ký waiter
+        // dưới id SỚM, event `file_done` cho id CUỐI về trước khi waiter
+        // cho id cuối tồn tại nên dispatcher stash event lại; waiter cũ
+        // chờ đủ 120s rồi lỗi "file_done event never arrived".
+        let stash_event = |client: &ApiClient| {
+            // Đúng dữ liệu dispatcher ghi vào stash (ws/mod.rs):
+            // {"fileUrl", "fileId"} dưới key là id cuối.
+            client.ctx().file_done_stash.store(
+                "454593359458".to_string(),
+                serde_json::json!({
+                    "fileUrl": "https://cdn/voice.aac",
+                    "fileId": "454593359458",
+                }),
+            );
+        };
+        // Đường CŨ (chỉ đăng ký dưới id sớm, không đăng ký lại): waiter
+        // sớm không bao giờ xong dù event đã stash — tái hiện lỗi live.
+        let old_client = blackhole_test_client(crate::context::RetryOptions::default()).await;
+        stash_event(&old_client);
+        let early_rx = register_upload_callback(&old_client, "111");
+        assert!(
+            timeout(Duration::from_millis(200), early_rx).await.is_err(),
+            "waiter id som phai ket (khong nhan duoc event da stash cho id cuoi)"
+        );
+        // Đường MỚI: đăng ký lại dưới id cuối lấy ngay event đã stash.
+        let client = blackhole_test_client(crate::context::RetryOptions::default()).await;
+        stash_event(&client);
+        let _early_rx = register_upload_callback(&client, "111");
+        let new_rx = reregister_upload_callback_for_final_id(
+            &client,
+            Some("111"),
+            "454593359458",
+        )
+        .expect("id cuoi khac id som thi phai dang ky lai");
+        let got = timeout(Duration::from_secs(5), new_rx)
+            .await
+            .expect("waiter id cuoi phai xong ngay nho event da stash")
+            .expect("oneshot khong duoc dong");
+        assert_eq!(got["fileUrl"], "https://cdn/voice.aac");
+        assert_eq!(got["fileId"], "454593359458");
+        // Id không đổi / id cuối rỗng: giữ nguyên waiter cũ (None).
+        assert!(reregister_upload_callback_for_final_id(&client, Some("454593359458"), "454593359458").is_none());
+        assert!(reregister_upload_callback_for_final_id(&client, Some("454593359458"), "").is_none());
+        assert!(reregister_upload_callback_for_final_id(&client, None, "").is_none());
     }
 
     #[test]
